@@ -232,16 +232,25 @@ impl<T: Completable + Cancellable> InFlight<T> {
     /// give back their resources.
     fn abort(mut self, error: &io::Error) -> Vec<T::Output> {
         let driver = self.handle.inner.driver().io();
-        let mut slots = mem::take(&mut self.slots).into_iter();
-        mem::take(&mut self.ops)
+        let slots = mem::take(&mut self.slots);
+        let mut ops = mem::take(&mut self.ops).into_iter();
+
+        // Entries are pushed in order, so the operations that have a slot come
+        // first. None of them completed yet.
+        let pushed: Vec<(usize, T)> = slots
             .into_iter()
-            .map(|op| match slots.next() {
-                Some(Slot::Pending(index)) => {
-                    driver.cancel_op(index, Some(op));
-                    T::complete_after_cancel(copy_error(error))
-                }
-                _ => op.complete_with_error(copy_error(error)),
+            .map(|slot| match slot {
+                Slot::Pending(index) => index,
+                Slot::Done(_) => unreachable!("no operation completed yet"),
             })
+            .zip(ops.by_ref())
+            .collect();
+        let cancelled = pushed.len();
+        driver.cancel_ops(pushed);
+
+        std::iter::repeat_with(|| T::complete_after_cancel(copy_error(error)))
+            .take(cancelled)
+            .chain(ops.map(|op| op.complete_with_error(copy_error(error))))
             .collect()
     }
 }
@@ -251,11 +260,15 @@ impl<T: Cancellable> Drop for InFlight<T> {
         // The kernel may still use the resources of the operations in flight,
         // so the driver keeps them until they complete. The operations that
         // completed, or were never pushed, are dropped.
-        let driver = self.handle.inner.driver().io();
-        for (op, slot) in mem::take(&mut self.ops).into_iter().zip(&self.slots) {
-            if let Slot::Pending(index) = *slot {
-                driver.cancel_op(index, Some(op));
+        let slots = mem::take(&mut self.slots);
+        let mut pending = Vec::new();
+        for (op, slot) in mem::take(&mut self.ops).into_iter().zip(slots) {
+            if let Slot::Pending(index) = slot {
+                pending.push((index, op));
             }
+        }
+        if !pending.is_empty() {
+            self.handle.inner.driver().io().cancel_ops(pending);
         }
     }
 }
@@ -265,22 +278,27 @@ enum Slot {
     /// In flight at this slab index.
     Pending(usize),
     /// Completed with this result.
-    Done(io::Result<u32>),
+    Done(CqeResult),
 }
 
 impl From<Slot> for CqeResult {
     fn from(slot: Slot) -> CqeResult {
         match slot {
-            Slot::Done(result) => CqeResult { result },
+            Slot::Done(cqe) => cqe,
             Slot::Pending(_) => unreachable!("every operation completed"),
         }
     }
 }
 
-/// Returns the handle of the current runtime, if it has io_uring set up.
+/// Returns the handle of the current runtime, if it has io_uring set up. The
+/// runtime creates its io_uring instance on first use, so this creates it if
+/// needed.
 pub(crate) fn uring_handle() -> io::Result<Handle> {
     let handle = Handle::try_current().map_err(io::Error::other)?;
-    let ready = handle.inner.driver().io.as_ref().is_some_and(|io| true);
+    let ready = match handle.inner.driver().io.as_ref() {
+        Some(io) => io.init_uring_now()?,
+        None => false,
+    };
 
     if !ready {
         return Err(io::Error::new(
@@ -305,7 +323,7 @@ fn poll_slots(driver: &driver::Handle, slots: &mut [Slot], waker: &Waker) -> boo
         };
 
         match ctx.poll_op(index, waker) {
-            PollOp::Ready(cqe) => *slot = Slot::Done(CqeResult::from(cqe).result),
+            PollOp::Ready(cqe) => *slot = Slot::Done(CqeResult::from(cqe)),
             PollOp::Pending(prev) => {
                 done = false;
                 replaced.extend(prev);

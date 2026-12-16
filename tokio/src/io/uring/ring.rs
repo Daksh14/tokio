@@ -569,7 +569,11 @@ impl fmt::Debug for Submit {
 
 /// The completions of a submission that failed with `error`: those of the
 /// entries, and the reads to end, which never started, with their buffers.
-fn fail_reads(entries: Vec<Completion>, reads: Vec<ReadToEnd>, error: &io::Error) -> Vec<Completion> {
+fn fail_reads(
+    entries: Vec<Completion>,
+    reads: Vec<ReadToEnd>,
+    error: &io::Error,
+) -> Vec<Completion> {
     let reads = reads
         .into_iter()
         .map(|read| (read.at, (Err(batch::copy_error(error)), Some(read.buf))));

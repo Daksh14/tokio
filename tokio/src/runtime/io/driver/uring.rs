@@ -1,18 +1,20 @@
-use io_uring::{cqueue, squeue::Entry, IoUring, Probe};
+use io_uring::{cqueue, opcode, squeue::Entry, IoUring, Probe};
 use mio::unix::SourceFd;
 use slab::Slab;
 
-use crate::runtime::driver::op::CancelData;
-use crate::runtime::driver::op::CqeResult;
 use crate::runtime::driver::op::{Cancellable, Lifecycle};
 use crate::{io::Interest, loom::sync::Mutex};
 
 use super::{Handle, TOKEN_WAKEUP};
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::{io, mem, task::Waker};
 
 const DEFAULT_RING_SIZE: u32 = 256;
+
+/// The user data of a request to cancel an op. Slab indices never reach it, so
+/// its completions are told apart from those of ops, and skipped.
+const CANCEL_USER_DATA: u64 = u64::MAX;
 
 fn register_probe(uring: &IoUring, probe: &mut Probe) -> io::Result<()> {
     match uring.submitter().register_probe(probe) {
@@ -83,28 +85,40 @@ impl UringContext {
         let cq = uring.completion();
 
         for cqe in cq {
+            // The completion of a request to cancel an op. The op posts its own.
+            if cqe.user_data() == CANCEL_USER_DATA {
+                continue;
+            }
             let idx = cqe.user_data() as usize;
+            // The kernel posts another completion for this op, and uses its
+            // resources until then.
+            let more = cqueue::more(cqe.flags());
 
             match ops.get_mut(idx) {
-                Some(lifecycle @ Lifecycle::Waiting(_)) => {
-                    let Lifecycle::Waiting(waker) =
-                        mem::replace(lifecycle, Lifecycle::Completed(cqe))
-                    else {
-                        unreachable!()
+                Some(lifecycle @ (Lifecycle::Waiting(_) | Lifecycle::Notifying(..))) => {
+                    let (waker, cqe) = match mem::replace(lifecycle, Lifecycle::Submitted) {
+                        Lifecycle::Waiting(waker) => (waker, cqe),
+                        // The first completion has the result. The later ones
+                        // only say whether the kernel is done.
+                        Lifecycle::Notifying(waker, first) => (waker, first),
+                        _ => unreachable!(),
                     };
-                    waker.wake_by_ref();
-                }
-                Some(Lifecycle::Cancelled(cancel_data)) => {
-                    if let CancelData::Open(_) = cancel_data {
-                        if let Ok(fd) = CqeResult::from(cqe).result {
-                            // SAFETY: the successful CQE result provides
-                            // a non-negative integer, and the event is
-                            // related to an open operation.
-                            unsafe { OwnedFd::from_raw_fd(fd as i32) };
-                        }
+                    if more {
+                        *lifecycle = Lifecycle::Notifying(waker, cqe);
+                    } else {
+                        *lifecycle = Lifecycle::Completed(cqe);
+                        waker.wake();
                     }
-                    // Op future was cancelled, so we discard the result.
-                    ops.remove(idx);
+                }
+                Some(Lifecycle::Cancelled(_)) => {
+                    // Op future was cancelled, so we discard the result, once
+                    // the kernel is done with the op's resources.
+                    if !more {
+                        let Lifecycle::Cancelled(data) = ops.remove(idx) else {
+                            unreachable!()
+                        };
+                        data.release(cqe);
+                    }
                 }
                 Some(other) => {
                     panic!("unexpected lifecycle for slot {idx}: {other:?}");
@@ -145,27 +159,39 @@ impl UringContext {
         self.ops.remove(index)
     }
 
+    /// Pushes a request to cancel the op at `index`, which the next submission
+    /// submits. Returns whether it was pushed.
+    fn push_cancel(&mut self, index: usize) -> bool {
+        let entry = opcode::AsyncCancel::new(index as u64)
+            .build()
+            .user_data(CANCEL_USER_DATA);
+
+        loop {
+            // SAFETY: the entry uses no memory.
+            if unsafe { self.ring_mut().submission().push(&entry) }.is_ok() {
+                return true;
+            }
+            // The submission queue is full, so flush it to make room.
+            if self.submit().is_err() {
+                return false;
+            }
+        }
+    }
+
     /// Takes the completion of the op at `index`, or makes `waker` its waker
     /// if it is still in flight.
     pub(crate) fn poll_op(&mut self, index: usize, waker: &Waker) -> PollOp {
         let lifecycle = self.ops.get_mut(index).expect("Lifecycle must be present");
 
-        match mem::replace(lifecycle, Lifecycle::Submitted) {
-            // Only replace the stored waker if it wouldn't wake the new one
-            Lifecycle::Waiting(prev) if !prev.will_wake(waker) => {
-                *lifecycle = Lifecycle::Waiting(waker.clone());
-                PollOp::Pending(Some(prev))
-            }
-
-            Lifecycle::Waiting(prev) => {
-                *lifecycle = Lifecycle::Waiting(prev);
-                PollOp::Pending(None)
-            }
-
+        let (prev, first) = match mem::replace(lifecycle, Lifecycle::Submitted) {
             Lifecycle::Completed(cqe) => {
                 self.ops.remove(index);
-                PollOp::Ready(cqe)
+                return PollOp::Ready(cqe);
             }
+
+            Lifecycle::Waiting(prev) => (prev, None),
+
+            Lifecycle::Notifying(prev, first) => (prev, Some(first)),
 
             Lifecycle::Submitted => {
                 unreachable!("Submitted lifecycle should never be seen here");
@@ -174,7 +200,19 @@ impl UringContext {
             Lifecycle::Cancelled(_) => {
                 unreachable!("Cancelled lifecycle should never be seen here");
             }
-        }
+        };
+
+        // Only replace the stored waker if it wouldn't wake the new one
+        let (waker, replaced) = if prev.will_wake(waker) {
+            (prev, None)
+        } else {
+            (waker.clone(), Some(prev))
+        };
+        *lifecycle = match first {
+            None => Lifecycle::Waiting(waker),
+            Some(first) => Lifecycle::Notifying(waker, first),
+        };
+        PollOp::Pending(replaced)
     }
 }
 
@@ -184,6 +222,21 @@ impl Drop for UringContext {
         if self.uring.is_none() {
             // Uring is not initialized or not supported.
             return;
+        }
+
+        // The ops that wait for a peer may never complete on their own. They
+        // were asked to cancel when their futures were dropped, but that is
+        // best effort, so ask again before waiting for them.
+        let waiting: Vec<usize> = self
+            .ops
+            .iter()
+            .filter(|(_, lifecycle)| {
+                matches!(lifecycle, Lifecycle::Cancelled(data) if data.cancel_in_kernel())
+            })
+            .map(|(index, _)| index)
+            .collect();
+        for index in waiting {
+            self.push_cancel(index);
         }
 
         // Make sure we flush the submission queue before dropping the driver.
@@ -219,18 +272,15 @@ impl Drop for UringContext {
             }
 
             for cqe in self.ring_mut().completion() {
-                let idx = cqe.user_data() as usize;
+                // Skip the completions of cancel requests, and keep the ops
+                // the kernel still uses.
+                if cqe.user_data() == CANCEL_USER_DATA || cqueue::more(cqe.flags()) {
+                    continue;
+                }
 
-                if let Some(Lifecycle::Cancelled(CancelData::Open(_))) = ops.get_mut(idx) {
-                    if let Ok(fd) = CqeResult::from(cqe).result {
-                        // SAFETY: the successful CQE result provides
-                        // a non-negative integer, and the event is
-                        // related to an open operation.
-                        unsafe { OwnedFd::from_raw_fd(fd as i32) };
-                    }
-                };
-
-                ops.remove(idx);
+                if let Some(Lifecycle::Cancelled(data)) = ops.try_remove(cqe.user_data() as usize) {
+                    data.release(cqe);
+                }
             }
         }
     }
@@ -276,25 +326,47 @@ impl Handle {
     pub(crate) async fn check_and_init(&self, opcode: u8) -> io::Result<bool> {
         let probe = self
             .uring_probe
-            .get_or_try_init(|| async {
-                let mut probe = Probe::new();
-                match self.try_init(&mut probe) {
-                    Ok(()) => Ok(Some(probe)),
-                    // If the system doesn't support io_uring, we set the probe to `None`.
-                    Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => Ok(None),
-                    // If we get EPERM, io-uring syscalls may be blocked (for example, by seccomp).
-                    // In this case, we try to fall back to spawn_blocking for this and future operations.
-                    // See also: https://github.com/tokio-rs/tokio/issues/7691
-                    Err(e) if e.raw_os_error() == Some(libc::EPERM) => Ok(None),
-                    // For other system errors, we just return it.
-                    Err(e) => Err(e),
-                }
-            })
+            .get_or_try_init(|| async { self.init_probe() })
             .await?;
 
         Ok(probe
             .as_ref()
             .is_some_and(|probe| probe.is_supported(opcode)))
+    }
+
+    /// Initializes the io_uring context now if it isn't yet, and returns
+    /// whether io_uring is supported.
+    ///
+    /// Unlike `check_and_init`, it doesn't wait for a task that is
+    /// initializing the context: it initializes it too, which is safe, as
+    /// `try_init` stores one ring.
+    pub(crate) fn init_uring_now(&self) -> io::Result<bool> {
+        if let Some(probe) = self.uring_probe.get() {
+            return Ok(probe.is_some());
+        }
+
+        let probe = self.init_probe()?;
+        let supported = probe.is_some();
+        // If a task is initializing the probe, it stores the same result.
+        let _ = self.uring_probe.set(probe);
+        Ok(supported)
+    }
+
+    /// Initializes the io_uring context, and returns its probe, or `None` if
+    /// the system doesn't support io_uring.
+    fn init_probe(&self) -> io::Result<Option<Probe>> {
+        let mut probe = Probe::new();
+        match self.try_init(&mut probe) {
+            Ok(()) => Ok(Some(probe)),
+            // If the system doesn't support io_uring, we set the probe to `None`.
+            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => Ok(None),
+            // If we get EPERM, io-uring syscalls may be blocked (for example, by seccomp).
+            // In this case, we try to fall back to spawn_blocking for this and future operations.
+            // See also: https://github.com/tokio-rs/tokio/issues/7691
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => Ok(None),
+            // For other system errors, we just return it.
+            Err(e) => Err(e),
+        }
     }
 
     /// Initialize the io_uring context if it hasn't been initialized yet.
@@ -398,8 +470,6 @@ impl Handle {
         waker: &Waker,
         mut pushed: impl FnMut(usize),
     ) -> io::Result<()> {
-        // assert!(self.uring_probe.is_some());
-
         let mut guard = self.get_uring().lock();
         let ctx = &mut *guard;
 
@@ -456,35 +526,58 @@ impl Handle {
     }
 
     pub(crate) fn cancel_op<T: Cancellable>(&self, index: usize, data: Option<T>) {
+        let data = data.expect("Data should be present");
+        self.cancel_ops([(index, data)]);
+    }
+
+    /// Cancels each op at its slab index, keeping its data alive until it
+    /// completes. Asks the kernel to cancel the ops that wait for a peer, and
+    /// submits those requests together.
+    pub(crate) fn cancel_ops<T: Cancellable>(&self, ops: impl IntoIterator<Item = (usize, T)>) {
         let mut guard = self.get_uring().lock();
         let ctx = &mut *guard;
-        let ops = &mut ctx.ops;
-        let Some(lifecycle) = ops.get_mut(index) else {
-            // The corresponding index doesn't exist anymore, so this Op is already complete.
-            return;
-        };
+        let mut pushed = false;
 
-        // This Op will be cancelled. Here, we don't remove the lifecycle from the slab to keep
-        // uring data alive until the operation completes.
+        for (index, data) in ops {
+            let Some(lifecycle) = ctx.ops.get_mut(index) else {
+                // The corresponding index doesn't exist anymore, so this Op is already complete.
+                continue;
+            };
 
-        let cancel_data = data.expect("Data should be present").cancel();
-        match mem::replace(lifecycle, Lifecycle::Cancelled(cancel_data)) {
-            Lifecycle::Submitted | Lifecycle::Waiting(_) => (),
-            // The driver saw the completion, but it was never polled.
-            Lifecycle::Completed(cqe) => {
-                if let Lifecycle::Cancelled(CancelData::Open(_)) = lifecycle {
-                    if let Ok(fd) = CqeResult::from(cqe).result {
-                        // SAFETY: the successful CQE result provides
-                        // a non-negative integer, and the event is
-                        // related to an open operation.
-                        unsafe { OwnedFd::from_raw_fd(fd as i32) };
+            // This Op will be cancelled. Here, we don't remove the lifecycle from the slab to keep
+            // uring data alive until the operation completes.
+
+            let cancel_data = data.cancel();
+            let in_kernel = cancel_data.cancel_in_kernel();
+            match mem::replace(lifecycle, Lifecycle::Cancelled(cancel_data)) {
+                Lifecycle::Submitted | Lifecycle::Waiting(_) => {
+                    if in_kernel {
+                        pushed |= ctx.push_cancel(index);
                     }
                 }
-                // We can safely remove the entry from the slab, as it has already been completed.
-                ops.remove(index);
+                // The op has its result, and only waits for the kernel to be
+                // done with its resources, so there is nothing to cancel.
+                Lifecycle::Notifying(..) => (),
+                // The driver saw the completion, but it was never polled.
+                Lifecycle::Completed(cqe) => {
+                    // We can safely remove the entry from the slab, as it has already been completed.
+                    let Lifecycle::Cancelled(data) = ctx.ops.remove(index) else {
+                        unreachable!()
+                    };
+                    data.release(cqe);
+                }
+                prev => panic!("Unexpected state: {prev:?}"),
+            };
+        }
+
+        if pushed {
+            // Ensure that the completion queue is not full before submitting.
+            while ctx.ring_mut().completion().is_full() {
+                ctx.dispatch_completions();
             }
-            prev => panic!("Unexpected state: {prev:?}"),
-        };
+            // Cancelling is best effort: if it fails, the ops complete on their own.
+            let _ = ctx.submit();
+        }
     }
 }
 
