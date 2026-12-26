@@ -1,5 +1,4 @@
 use super::super::{Driver, Handle};
-use super::RegisterResult;
 use crate::runtime::driver::op::Lifecycle;
 
 use io_uring::{opcode, Probe};
@@ -129,7 +128,7 @@ fn register_failure_does_not_store_the_ring() {
 // dropping the op and freeing the buffer while it is still in use.
 #[test]
 #[cfg_attr(miri, ignore)]
-fn register_op_keeps_entry_on_submit_failure() {
+fn keeps_entry_on_submit_failure() {
     let Some((_driver, handle)) = ready_handle() else {
         return;
     };
@@ -138,13 +137,10 @@ fn register_op_keeps_entry_on_submit_failure() {
 
     let entry = opcode::Nop::new().build();
     // SAFETY: the no-op entry does not reference any buffer.
-    let res = unsafe { handle.register_op(entry, futures::task::noop_waker()) };
+    let index = unsafe { handle.register_op(entry, futures::task::noop_waker()) }.unwrap();
 
-    // The entry was pushed before the submit failed, so the slot is kept and its
-    // index handed back for the caller to cancel.
-    let RegisterResult::Pushed { index, .. } = res else {
-        panic!("expected Pushed after a post-push submit failure");
-    };
+    let turn = std::panic::AssertUnwindSafe(|| handle.turn_ring(0));
+    std::panic::catch_unwind(turn).expect_err("submitted to /dev/null");
     assert!(matches!(
         handle.get_uring().lock().ops.get(index),
         Some(Lifecycle::Waiting(_))

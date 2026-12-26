@@ -34,10 +34,7 @@ pub(crate) async fn read_uring(path: &Path) -> io::Result<Vec<u8>> {
         // https://blog.rust-lang.org/2025/12/05/Updating-musl-1.2.5/
         any(target_env = "gnu", target_os = "android")
     )]
-    let size_hint = Op::file_metadata(&file)?
-        .await
-        .map(|m| m.len() as usize)
-        .ok();
+    let size_hint = cached_size(&file);
 
     let fd: OwnedFd = file
         .try_into_std()
@@ -51,6 +48,31 @@ pub(crate) async fn read_uring(path: &Path) -> io::Result<Vec<u8>> {
     }
 
     read_to_end_uring(fd, buf).await
+}
+
+/// The size of the file, as far as the kernel knows it already.
+///
+/// This is a system call, as io_uring runs every `statx` in a kernel thread, which
+/// takes much longer than reading a small file.
+#[cfg(any(target_env = "gnu", target_os = "android"))]
+fn cached_size(file: &crate::fs::File) -> Option<usize> {
+    use std::os::fd::AsRawFd;
+
+    let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // Don't ask a remote filesystem for the current size, as that blocks.
+    let flags = libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC;
+    // SAFETY: the path is a C string, and `stat` has room for the result.
+    let ret = unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            flags,
+            libc::STATX_SIZE,
+            stat.as_mut_ptr(),
+        )
+    };
+    // SAFETY: the kernel initialized `stat`, as the call succeeded.
+    (ret == 0).then(|| unsafe { stat.assume_init() }.stx_size as usize)
 }
 
 async fn read_to_end_uring(mut fd: OwnedFd, mut buf: Vec<u8>) -> io::Result<Vec<u8>> {

@@ -417,4 +417,14 @@ cfg_not_time! {
 
 cfg_io_uring! {
     pub(crate) mod op;
+
+    impl Handle {
+        #[cfg(feature = "rt-multi-thread")]
+        pub(crate) fn with_worker_rings(mut self, workers: usize) -> Self {
+            if let IoHandle::Enabled(io) = &mut self.io {
+                io.add_worker_rings(workers);
+            }
+            self
+        }
+    }
 }

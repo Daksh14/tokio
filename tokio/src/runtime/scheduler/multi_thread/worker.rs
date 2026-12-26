@@ -623,6 +623,11 @@ impl Context {
                 continue;
             }
 
+            core = self.submit_uring(core);
+            if core.has_tasks() {
+                continue;
+            }
+
             // We consumed all work in the queues and will start searching for work.
             core.stats.end_processing_scheduled_tasks();
 
@@ -830,6 +835,8 @@ impl Context {
 
             core.stats.end_processing_scheduled_tasks();
 
+            core = self.submit_uring(core);
+
             // Call `park` with a 0 timeout. This enables the I/O driver, timer, ...
             // to run without actually putting the thread to sleep.
             core = self.park_yield(core);
@@ -942,6 +949,54 @@ impl Context {
             self.worker.handle.notify_parked_local();
         }
         core
+    }
+
+    /// Submits the io_uring operations that this worker queued. Tasks whose
+    /// operations complete right away are runnable afterwards.
+    fn submit_uring(&self, core: Box<Core>) -> Box<Core> {
+        #[cfg(all(
+            tokio_unstable,
+            feature = "io-uring",
+            feature = "rt",
+            feature = "fs",
+            target_os = "linux",
+        ))]
+        if let Some(io) = self.worker.handle.driver.io.as_ref() {
+            let ring = self.worker.index + 1;
+            if io.has_queued_ops(ring) {
+                // As in `park_internal`, tasks are woken to the local queue, and others
+                // are notified once all are there.
+                let mut core = core;
+                let park = core.park.take();
+                *self.core.borrow_mut() = Some(core);
+                io.turn_ring(ring);
+                core = self.core.borrow_mut().take().expect("core missing");
+                core.park = park;
+                if core.should_notify_others() {
+                    self.worker.handle.notify_parked_local();
+                }
+                return core;
+            }
+        }
+        core
+    }
+
+    /// The io_uring of this worker, or the shared one if the thread does not run the
+    /// worker, as in `block_in_place`, or if `io` is of another runtime.
+    #[cfg(all(
+        tokio_unstable,
+        feature = "io-uring",
+        feature = "rt",
+        feature = "fs",
+        target_os = "linux",
+    ))]
+    pub(crate) fn uring_index(&self, io: &crate::runtime::io::Handle) -> usize {
+        let own = self.worker.handle.driver.io.as_ref();
+        if self.core.borrow().is_some() && own.is_some_and(|own| std::ptr::eq(own, io)) {
+            self.worker.index + 1
+        } else {
+            0
+        }
     }
 
     pub(crate) fn defer(&self, waker: &Waker) {

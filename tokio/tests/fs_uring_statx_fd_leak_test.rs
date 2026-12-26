@@ -43,14 +43,14 @@ fn fd_count() -> usize {
 /// Second poll:
 /// - happens after the kernel completes the open and Tokio stores the CQE as
 ///   `Lifecycle::Completed(cqe)` and wakes the task,
-/// - polls inner future again to execute `Op::file_metadata`/Statx operation
+/// - polls inner future again to start the first read operation
 ///
 /// Third poll:
-/// - happens after the kernel completes the statx and Tokio stores the CQE as
+/// - happens after the kernel completes the read and Tokio stores the CQE as
 ///   `Lifecycle::Completed(cqe)` and wakes the task,
 /// - stays pending forever so the task can be aborted.
 ///
-/// Aborting the task here drops the inner `Op::file_metadata()` future while Tokio
+/// Aborting the task here drops the inner read operation while Tokio
 /// still has a completed CQE sitting in the slab.
 struct PollOpenOnceThenNeverRepoll<F> {
     inner: Pin<Box<F>>,
@@ -84,8 +84,8 @@ where
 
 async fn completed_then_dropped_before_repoll(path: PathBuf) {
     // `tokio::fs::read` has an Open operation occurring (via OpenOptions) before doing a
-    // Statx operation (via `Op::file_metadata`), we must poll and complete the Open operation
-    // first to then be able to poll the Statx operation.
+    // Read operation, we must poll and complete the Open operation first to then be able to
+    // poll the Read operation.
     const POLL_PENDING_COUNT: usize = 3;
     let mut poll_senders: Vec<UnboundedSender<()>> = Vec::new();
     let mut poll_receivers = Vec::new();
@@ -115,13 +115,13 @@ async fn completed_then_dropped_before_repoll(path: PathBuf) {
         if i == 0 {
             poll_receiver.recv().await.unwrap();
         } else {
-            // Wait until Tokio wakes the task because the open/statx completed. At this point
+            // Wait until Tokio wakes the task because the open/read completed. At this point
             // the CQE should already be stored as `Lifecycle::Completed(cqe)`.
             let _ = timeout(Duration::from_secs(2), poll_receiver.recv()).await;
         }
     }
 
-    // Abort now, before the inner statx future gets re-polled and consumes the CQE.
+    // Abort now, before the inner read future gets re-polled and consumes the CQE.
     handle.abort();
     let err = handle.await.unwrap_err();
     assert!(err.is_cancelled(), "task was not cancelled as expected");

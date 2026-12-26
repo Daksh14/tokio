@@ -78,10 +78,6 @@ impl<B: ReadBuffer, F: UringFd> Completable for Read<B, F> {
     fn complete_with_error(self, err: Error) -> Self::Output {
         (Err(err), Some(self.fd), Some(self.buf))
     }
-
-    fn complete_after_cancel(err: Error) -> Self::Output {
-        (Err(err), None, None)
-    }
 }
 
 impl Cancellable for Read<Vec<u8>, OwnedFd> {
